@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
-import { getVideoInfo, RawCookie } from '../dist/index.js'
+import { chooseFormat, getVideoInfo, RawCookie } from '../dist/index.js'
+
+const videos = [
+    { format_id: '313', format_note: '2160p' },
+    { format_id: '160', format_note: '144p' }
+]
+assert.equal(chooseFormat(videos, { quality: '160' }).format_id, '160')
+assert.equal(chooseFormat(videos, { quality: '2160' }).format_id, '313')
 
 const previous = getGlobalDispatcher()
 const agent = new MockAgent()

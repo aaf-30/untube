@@ -119,16 +119,14 @@ export function chooseFormat(formats: YouTubeFormat[], options: ChooseFormatOpti
             if (filtered.length === 0) throw new Error('No video formats found.');
             return filtered[0] as YouTubeFormat;
         default: {
-            const exactMatch = filtered.find(
-                (f) =>
-                    f.format_id === quality ||
-                    f.format_note === quality ||
-                    (typeof quality === 'string' && f.format_note.includes(quality))
-            );
-            if (!exactMatch) {
+            // An itag such as "160" must win over a label such as "2160p".
+            const match = filtered.find(f => f.format_id === quality)
+                ?? filtered.find(f => f.format_note === quality)
+                ?? filtered.find(f => f.format_note.includes(quality));
+            if (!match) {
                 throw new Error(`No format found matching quality: ${quality}`);
             }
-            return exactMatch;
+            return match;
         }
     }
 }

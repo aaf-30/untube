@@ -153,6 +153,11 @@ For direct formats, `getVideoInfo()` probes a final media URL after signature so
 
 ## SABR Downloads
 
+> [!WARNING]
+> **SABR is experimental for long videos.** Downloads may slow to playback speed or stall. In a test with a 10-minute 35-second video, downloads stalled after the first 60-70 seconds of media. The tests ended before we could confirm whether the downloads would resume.
+>
+> For faster downloads, try direct URLs first (omit `sabr`). If you use SABR, set a timeout appropriate for the full download (for example, `signal: AbortSignal.timeout(120_000)` for two minutes) and handle retries in your application.
+
 Pass **`sabr: true`** to `untube()` or `untube.getVideoInfo()` to force WEB SABR playback for on-demand videos. This option overrides `client`. Cookies are optional.
 
 | Option | Playback behavior |

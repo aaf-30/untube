@@ -39,7 +39,13 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
         sabr.on('error', error => output.destroy(error))
         const { audioStream, videoStream } = await sabr.start(selected.hasAudio
             ? { isPostLiveDvr: false, enabledTrackTypes: EnabledTrackTypes.AUDIO_ONLY, audioFormat: selected }
-            : { isPostLiveDvr: false, videoFormat: selected, audioPreferences: {} })
+            : {
+                isPostLiveDvr: false,
+                videoFormat: selected,
+                // This companion track is discarded, so minimize its network cost.
+                audioFormat: formats => formats.reduce((lowest, next) =>
+                    next.bitrate < lowest.bitrate ? next : lowest)
+            })
         try {
             // SABR requires an audio companion when requesting video.
             if (!selected.hasAudio) Readable.fromWeb(audioStream).on('error', err => output.destroy(err)).resume()
