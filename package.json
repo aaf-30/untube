@@ -1,6 +1,6 @@
 {
   "name": "untube",
-  "version": "4.0.5",
+  "version": "4.1.0",
   "description": "Lightweight YouTube video metadata & streaming URL extractor for Node.js. High reliability ported from yt-dlp",
   "keywords": [
     "youtube",
@@ -51,6 +51,7 @@
   },
   "dependencies": {
     "astring": "^1.9.0",
+    "googlevideo": "^5.2.0",
     "meriyah": "^7.1.0",
     "p-limit": "^7.3.0",
     "tough-cookie": "^6.0.1",

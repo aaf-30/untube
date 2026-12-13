@@ -16,6 +16,9 @@ A lightweight, extremely fast YouTube video downloader and metadata scraper for 
 - [Fetching Metadata (Basic Usage)](#fetching-metadata-basic-usage)
 - [Downloading Videos (Streaming)](#downloading-videos-streaming)
 - [Configuration Options](#configuration-options)
+- [SABR Downloads](#sabr-downloads)
+  - [Signed-in playback and format discovery](#signed-in-playback-and-format-discovery)
+  - [Manual fallback after a soft block](#manual-fallback-after-a-soft-block)
 - [Format Selection & Merging](#format-selection--merging)
 - [Format Utilities](#format-utilities)
 - [YouTube Music Search](#youtube-music-search)
@@ -126,6 +129,7 @@ stream.pipe(fs.createWriteStream('video.mp4'));
 | `format` | `string` | `'highest'` | Quality preset (e.g., `'highestaudio'`, `'1080p'`) or specific `itag`. |
 | `filter` | `string \| function` | `undefined` | Filter formats (e.g., `'audioonly'`, `'videoonly'`). |
 | `mode` | `'parallel' \| 'sequential'` | `'parallel'` | Download strategy. `'parallel'` is faster; `'sequential'` is better for live playback. |
+| `sabr` | `boolean` | `false` | Force WEB SABR playback. Overrides `client`. |
 | `proxy` | `string` | `undefined` | Proxy URL (HTTP/HTTPS). |
 | `cookies` | `string \| RawCookie` | `undefined` | Path to Netscape cookie file or `RawCookie` instance. |
 | `signal` | `AbortSignal` | `undefined` | Signal to abort the download. |
@@ -133,18 +137,103 @@ stream.pipe(fs.createWriteStream('video.mp4'));
 ### `untube.getVideoInfo(idOrUrl, options)`
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
+| `sabr` | `boolean` | `false` | Force WEB SABR playback. Overrides `client`. |
 | `proxy` | `string` | `undefined` | Proxy URL (HTTP/HTTPS). |
 | `cookies` | `string \| RawCookie` | `undefined` | Path to Netscape cookie file or `RawCookie` instance. Cookie files are updated in place with rotations/deletions from YouTube's `Set-Cookie` responses. |
 | `client` | `string` | `undefined` | Force a specific InnerTube client (`visionos`, `mweb`). Defaults to trying them in that order. |
 | `potProviderUrl` | `string` | `undefined` | Optional bgutil-compatible PO token provider. Accepts either a base URL (e.g. `http://127.0.0.1:4416`) or the full `/get_pot` endpoint. **When omitted, tokens are minted in-process** and cached in memory. |
 
-> **Note on PO tokens:** `mweb` needs a PO token for its stream URLs to be accepted by the CDN; `visionos` works without one, so a plain `getVideoInfo(id)` never boots the minter. Token minting runs in-process by default: the first call that needs one costs a few seconds (it boots a sandbox and evaluates YouTube's BotGuard interpreter), and later calls reuse the cached token or mint in well under a second. `closeMinter()` releases all local minter sessions if you want the process to exit promptly. Local minting uses the configured `proxy`; sessions and token caches are separated by proxy URL. Integrity tokens refresh before their reported expiry, and cached PO tokens never outlive that expiry.
+> **Note on PO tokens:** `mweb` and `web` need a PO token for playback. A successful `visionos` request skips the minter. Token minting runs in-process by default: the first call that needs one costs a few seconds (it boots a sandbox and evaluates YouTube's BotGuard interpreter), and later calls reuse the cached token or mint in well under a second. `closeMinter()` releases all local minter sessions if you want the process to exit promptly. Local minting uses the configured `proxy`; sessions and token caches are separated by proxy URL. Integrity tokens refresh before their reported expiry, and cached PO tokens never outlive that expiry.
 
-`mweb` GVS tokens bind to the video ID when YouTube enables the content-token experiment, otherwise to the full account Data Sync ID for logged-in sessions or visitor data for guests. Missing account binding fails explicitly instead of minting a guest token. Provider binding echoes must match the requested binding and never replace visitor data.
+GVS tokens for `mweb` and `web` bind to the video ID when YouTube enables the content-token experiment, otherwise to the full account Data Sync ID for logged-in sessions or visitor data for guests. Missing account binding fails explicitly instead of minting a guest token. Provider binding echoes must match the requested binding and never replace visitor data.
 
-`getVideoInfo()` probes a final media URL after signature solving and token attachment. If the CDN returns 403 for `mweb`, it discards cached tokens for that proxy, resets the local minter, and retrieves fresh metadata once. A repeated 403 fails or falls back to another available client. Minting failures on `mweb` now reject the request instead of returning URLs without a PO token. Network errors during the probe remain best-effort.
+For direct formats, `getVideoInfo()` probes a final media URL after signature solving and token attachment. If the CDN returns 403 for `mweb`, it discards cached tokens for that proxy, resets the local minter, and retrieves fresh metadata once. A repeated 403 fails or falls back to another available client. Minting failures on `mweb` now reject the request instead of returning URLs without a PO token. Network errors during the probe remain best-effort.
 
 ---
+
+## SABR Downloads
+
+Pass **`sabr: true`** to `untube()` or `untube.getVideoInfo()` to force WEB SABR playback for on-demand videos. This option overrides `client`. Cookies are optional.
+
+| Option | Playback behavior |
+| --- | --- |
+| Omitted or `sabr: false` | Try direct URLs only. SABR-only responses count as soft blocks. |
+| `sabr: true` | Use WEB SABR only. If unavailable, the request fails. |
+
+### Download audio or video
+
+This example saves AAC audio (itag 140). To save a video-only MP4 from the same sample, change the format to `'160'` and the filename to `video.mp4`. Available itags vary by video.
+
+```js
+import untube from 'untube'
+import { createWriteStream } from 'node:fs'
+import { pipeline } from 'node:stream/promises'
+
+try {
+    const audio = untube('jNQXAC9IVRw', { sabr: true, format: '140' })
+    await pipeline(audio, createWriteStream('audio.m4a'))
+} finally {
+    await untube.closeMinter()
+}
+```
+
+When `format.protocol === 'sabr'`, `format.url` is a shared streaming endpoint. Use `untube()` to handle the protocol. Each download outputs one track. Video downloads also receive and discard companion audio. SABR uses its own streaming mode and does not emit percentage progress. Live streams are unsupported.
+
+### Signed-in playback and format discovery
+
+Use the same options for metadata and playback. The cookie file uses [Netscape format](#cookie-handling) and may be updated during playback. Remove the `cookies` field for guest access.
+
+```js
+import untube from 'untube'
+import { createWriteStream } from 'node:fs'
+import { pipeline } from 'node:stream/promises'
+
+const id = 'jNQXAC9IVRw'
+const options = { sabr: true, cookies: './cookies.txt' }
+
+try {
+    const info = await untube.getVideoInfo(id, options)
+    console.log('Player login', info.logged_in)
+    console.table(info.formats.map(({ format_id, protocol, ext, resolution }) =>
+        ({ format_id, protocol, ext, resolution })
+    ))
+
+    const video = untube.chooseFormat(info.formats, { quality: 'highestvideo' })
+    const stream = untube(id, { ...options, format: video.format_id })
+    await pipeline(stream, createWriteStream(`video.${video.ext}`))
+} finally {
+    await untube.closeMinter()
+}
+```
+
+### Manual fallback after a soft block
+
+Your application controls retries. This example retries audio extraction once with SABR when the direct clients report a soft block. Other errors propagate to the caller.
+
+```js
+import untube from 'untube'
+import { createWriteStream } from 'node:fs'
+import { pipeline } from 'node:stream/promises'
+
+const id = 'jNQXAC9IVRw'
+const download = sabr => pipeline(
+    untube(id, { sabr, format: '140' }),
+    createWriteStream('audio.m4a')
+)
+
+try {
+    await download(false)
+} catch (error) {
+    if (!error.message.includes('Soft-block detected')) throw error
+    await download(true)
+} finally {
+    await untube.closeMinter()
+}
+```
+
+### Testing SABR locally
+
+Run `node scripts/test-sabr.mjs` after building to test audio and video against YouTube. Pass a cookie file as the first argument to test a signed-in session without modifying the file.
 
 ## Format Selection & Merging
 
@@ -231,6 +320,8 @@ console.log('Thumbnail:', track.thumbnail);
 
 Using cookies is highly recommended to avoid rate limits, access age-restricted videos, or bypass regional restrictions.
 
+The default client order stays `visionos` then `mweb` even when cookies are supplied. The watch page can be signed in while `visionos` plays as a guest. For account playback, pass `{ client: 'mweb', cookies: 'cookies.txt' }` for direct URLs or `{ sabr: true, cookies: 'cookies.txt' }` for WEB SABR. Check `info.logged_in` to see the playback status.
+
 ### 1. Using a File (Netscape format)
 Export cookies in **Netscape format** from your browser (e.g., using "Get cookies.txt LOCALLY" extension) and provide the file path:
 ```typescript
@@ -263,8 +354,9 @@ untube('videoId', { cookies: myRawCookie });
 | `thumbnail` | `string` | Highest resolution thumbnail URL. |
 | `formats` | `YouTubeFormat[]` | Array of available formats. |
 | `captions` | `YouTubeCaption[]` | Array of available subtitles. |
-| `logged_in` | `boolean \| null` | YouTube's own view of the session (`ytcfg.LOGGED_IN`); `null` if YouTube did not report it. |
-| `has_auth_cookies` | `boolean` | Whether the supplied cookies were an authenticated session (`SAPISID` family + `LOGIN_INFO`), evaluated before any request is made. **`has_auth_cookies && !logged_in` means the session expired or was rotated** — export the cookies again. |
+| `logged_in` | `boolean \| null` | Playback login status. Always `false` for guest-only `visionos`. For `mweb` and WEB SABR, the player response takes precedence over the watch page. |
+| `watch_logged_in` | `boolean \| null` | Watch-page login status from `ytcfg.LOGGED_IN`. Returns `null` when unavailable. |
+| `has_auth_cookies` | `boolean` | Whether the original cookie jar contained a SAPISID-family cookie and LOGIN_INFO. If true and `watch_logged_in === false`, the session may have expired. |
 
 ### `YouTubeFormat`
 | Property | Type | Description |
@@ -275,7 +367,8 @@ untube('videoId', { cookies: myRawCookie });
 | `vcodec` | `string` | Video codec. `'none'` for audio-only. |
 | `acodec` | `string` | Audio codec. `'none'` for video-only. |
 | `filesize` | `number \| null` | File size in bytes. |
-| `url` | `string` | Direct streaming URL (decrypted). |
+| `url` | `string` | Direct streaming URL or shared SABR endpoint. |
+| `protocol` | `string` | Check for `sabr` before using the URL directly. |
 
 ### `YTMusicTrackInfo`
 | Property | Type | Description |

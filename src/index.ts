@@ -1,3 +1,4 @@
+import { registerSabr, downloadSabr } from './sabr.js'
 import CookieManager, { RawCookie } from './cookie-manager.js'
 import jsc from './solver-bundle.js'
 import crypto from 'node:crypto'
@@ -200,13 +201,11 @@ export interface VideoInfo {
     formats: YouTubeFormat[]
     captions: YouTubeCaption[]
     availability: string
-    /** YouTube's own view of the session that served the request (watch-page ytcfg `LOGGED_IN`). `null` when YouTube did not report it. */
+    /** Playback login status. VISIONOS always requests guest playback. */
     logged_in: boolean | null
-    /**
-     * Whether the cookie jar held YouTube auth cookies (`SAPISID` family + `LOGIN_INFO`).
-     * `has_auth_cookies && !logged_in` means YouTube ignored them: the session expired
-     * or was rotated, so export the cookies again.
-     */
+    /** Watch-page ytcfg.LOGGED_IN, independent of the selected player client. */
+    watch_logged_in: boolean | null
+    /** Whether SAPISID-family and LOGIN_INFO cookies were supplied before any requests. */
     has_auth_cookies: boolean
     _client?: string
 }
@@ -225,6 +224,11 @@ export interface InnerTubeClientConfig {
 }
 
 export const CLIENT_CONFIGS: Record<string, InnerTubeClientConfig> = {
+    web: {
+        name: 'web', clientName: 'WEB', clientId: '1', clientVersion: '',
+        origin: 'https://www.youtube.com',
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    },
     visionos: {
         name: 'visionos',
         clientName: 'VISIONOS',
@@ -250,6 +254,8 @@ export const CLIENT_CONFIGS: Record<string, InnerTubeClientConfig> = {
 export interface GetVideoInfoOptions {
     cookies?: string | RawCookie
     proxy?: string
+    /** Force WEB SABR playback instead of direct URLs. Overrides client. */
+    sabr?: boolean
     client?: 'visionos' | 'mweb' | string
     potProviderUrl?: string
 }
@@ -289,15 +295,13 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
     await cm.load()
     // Snapshot taken *before* any request: YouTube answers an expired session with
     // Set-Cookie that clears the auth cookies, and those are saved back to the file.
-    // Reading it up front is what makes `has_auth_cookies && !logged_in` mean "expired"
-    // rather than "no cookies were provided".
     const hasAuthCookies = attempts.hasAuthCookies ??= hasAuthCookiesIn(cm.jar, 'https://www.youtube.com')
 
     const watchUrl = `https://www.youtube.com/watch?v=${videoId}`
     const cookieString = cm.getCookieString(watchUrl)
 
     const headers: Record<string, string> = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'User-Agent': CLIENT_CONFIGS.web!.userAgent,
         'Accept-Language': 'en-US,en;q=0.9',
     }
     if (cookieString) {
@@ -357,22 +361,21 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
     const apiCookieString = cm.getCookieString(apiUrl)
     const sapisidCookie = cm.jar.getCookiesSync(apiUrl).find((c: any) => c.key === 'SAPISID')
 
-    let candidateClientNames: string[]
-    if (options.client) {
-        if (!CLIENT_CONFIGS[options.client]) {
-            throw new Error(`Unknown InnerTube client "${options.client}". Available clients: ${Object.keys(CLIENT_CONFIGS).join(', ')}`)
+    const directClients = ['visionos', 'mweb']
+    const useSabr = options.sabr === true
+    if (!useSabr && options.client && !directClients.includes(options.client)) {
+        if (options.client === 'web') {
+            throw new Error('YouTube Error (web): Soft-block detected (SABR-only response). Set sabr: true to use SABR.')
         }
-        candidateClientNames = [options.client]
-    } else {
-        // visionos needs no cookies/PO token and returns the full format ladder;
-        // mweb unlocks logged-in content but needs a GVS PO token.
-        // (The `web` and `web_embedded` clients were removed: YouTube forces SABR on
-        // `web` -- it only ever yielded the muxed itag 18 even with a correctly bound
-        // PO token -- and `web_embedded` replies "This video is unavailable" unless the
-        // request carries the embed page's session-bound encrypted context.)
-        candidateClientNames = ['visionos', 'mweb']
+        throw new Error(`Unknown InnerTube client "${options.client}". Available clients: ${directClients.join(', ')}`)
     }
+    const candidateClientNames = useSabr ? ['web'] : options.client ? [options.client] : directClients
 
+    const sabrUrl = initialPlayerResponse.streamingData?.serverAbrStreamingUrl
+    const ustreamer = initialPlayerResponse.playerConfig?.mediaCommonConfig?.mediaUstreamerRequestConfig?.videoPlaybackUstreamerConfig
+    const sabrFormats = initialPlayerResponse.streamingData?.adaptiveFormats?.filter(
+        (f: any) => !f.drmFamilies && !f.drmTrackType && (f.audioQuality || f.qualityLabel)
+    )
     let json: any = null
     let lastError: any = null
     let generatedPoToken: string | undefined = undefined
@@ -381,6 +384,12 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
     for (const clientKey of candidateClientNames.filter((name) => !attempts.rejected.has(name))) {
         generatedPoToken = undefined;
         const clientConfig = CLIENT_CONFIGS[clientKey]!
+        if (clientKey === 'web' && (!sabrUrl || !ustreamer || !sabrFormats?.length ||
+            !ytcfg.INNERTUBE_CLIENT_VERSION || initialPlayerResponse.videoDetails?.isLive ||
+            initialPlayerResponse.videoDetails?.videoId !== videoId)) {
+            lastError ??= new Error(initialPlayerResponse.playabilityStatus?.reason || 'No playable WEB SABR VOD session on the watch page')
+            continue
+        }
         const clientVersion = (clientKey === 'mweb' && ytcfg.INNERTUBE_CLIENT_VERSION) ? ytcfg.INNERTUBE_CLIENT_VERSION : clientConfig.clientVersion
 
         const clientPayload: any = {
@@ -423,8 +432,8 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
                     : { type: 'visitor', value: visitorData || '' }
             if (!binding.value) {
                 throw new Error(authenticated && !gvsBindToVideoId
-                    ? 'A GVS PO token for logged-in mweb requires an account Data Sync ID, but YouTube did not provide one'
-                    : 'A GVS PO token for guest mweb requires visitor data, but YouTube did not provide it')
+                    ? 'A GVS PO token for logged-in playback requires an account Data Sync ID, but YouTube did not provide one'
+                    : 'A GVS PO token for guest playback requires visitor data, but YouTube did not provide it')
             }
             if (options.potProviderUrl) {
                 const pot = await getPoToken(options.potProviderUrl, binding, dispatcher, options.proxy)
@@ -435,8 +444,13 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
                 generatedPoToken = await getLocalPoToken(binding, options.proxy)
             }
         }
-        if (clientKey === 'mweb' && !generatedPoToken) {
-            throw new Error('A GVS PO token is required for mweb, but the provider returned no token or the content binding is missing')
+        if (clientKey !== 'visionos' && !generatedPoToken) {
+            throw new Error('A GVS PO token is required for this client, but the provider returned no token or the content binding is missing')
+        }
+        if (clientKey === 'web') {
+            json = { ...initialPlayerResponse, streamingData: { adaptiveFormats: sabrFormats } }
+            successfulClient = clientKey
+            break
         }
         if (clientVisitorData) {
             clientPayload.visitorData = clientVisitorData
@@ -502,17 +516,6 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
                 continue
             }
 
-            const fmts = [
-                ...(resJson.streamingData?.formats || []),
-                ...(resJson.streamingData?.adaptiveFormats || [])
-            ]
-            
-            const usableFmts = fmts.filter((f: any) => f.url || f.signatureCipher || f.cipher)
-            if (usableFmts.length === 0) {
-                lastError = new Error(`No usable streaming formats returned for client ${clientKey}`)
-                continue
-            }
-
             const adaptiveFmts = resJson.streamingData?.adaptiveFormats || []
             if (adaptiveFmts.length > 0) {
                 const usableAdaptive = adaptiveFmts.filter((f: any) => f.url || f.signatureCipher || f.cipher)
@@ -523,6 +526,19 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
                     lastError = new Error(`YouTube Error (${clientKey}): Soft-block detected (${usableAdaptive.length}/${adaptiveFmts.length} adaptive formats usable; SABR-only response)`)
                     continue
                 }
+            }
+
+            const fmts = [
+                ...(resJson.streamingData?.formats || []),
+                ...(resJson.streamingData?.adaptiveFormats || [])
+            ]
+
+            const usableFmts = fmts.filter((f: any) => f.url || f.signatureCipher || f.cipher)
+            if (usableFmts.length === 0) {
+                lastError = new Error(resJson.streamingData?.serverAbrStreamingUrl
+                    ? `YouTube Error (${clientKey}): Soft-block detected (SABR-only response)`
+                    : `No usable streaming formats returned for client ${clientKey}`)
+                continue
             }
 
             json = resJson
@@ -556,7 +572,8 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
         return result.preprocessed_player
     }
 
-    const allFormats: any[] = [
+    const sabrEndpoint = successfulClient === 'web' ? { url: sabrUrl } : undefined
+    const allFormats: any[] = sabrEndpoint ? [sabrEndpoint] : [
         ...(json.streamingData?.formats || []),
         ...(json.streamingData?.adaptiveFormats || []),
     ]
@@ -632,7 +649,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
     }
     
     // Append the GVS PO Token to format URLs if generated
-    if (generatedPoToken) {
+    if (generatedPoToken && !sabrEndpoint) {
         if (json.streamingData?.formats) {
             for (const format of json.streamingData.formats) {
                 if (format.url) {
@@ -656,7 +673,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
     // Probe only the final URL, after both signature/n solving and PO token attachment.
     const probeFormat = allFormats.find((f) => f.itag === 140 && f.url) || allFormats.find((f) => f.url)
     let cdnForbidden = false
-    if (probeFormat) {
+    if (!sabrEndpoint && probeFormat) {
         try {
             const probe = await fetch(probeFormat.url, {
                 method: 'GET',
@@ -682,7 +699,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
             return getVideoInfoAttempt(idOrUrl, options, attempts, dispatcher)
         }
         attempts.rejected.add(successfulClient)
-        if (!options.client && Object.keys(CLIENT_CONFIGS).some((name) => !attempts.rejected.has(name))) {
+        if (!options.client && candidateClientNames.some((name) => !attempts.rejected.has(name))) {
             return getVideoInfoAttempt(idOrUrl, options, attempts, dispatcher)
         }
         throw new Error(`YouTube CDN returned 403 Forbidden (${successfulClient}) after URL decryption${attempts.refreshed.has(successfulClient) ? ' and one PO token refresh' : ''}`)
@@ -691,18 +708,30 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
     json.videoDetails = { ...(initialPlayerResponse.videoDetails || {}), ...(json.videoDetails || {}) }
     json.microformat = initialPlayerResponse.microformat || json.microformat
 
+    // The watch page can be signed in while the player request is anonymous.
+    const loggedOut = json.responseContext?.mainAppWebResponseContext?.loggedOut
+    const playerLoggedIn = successfulClient === 'visionos' ? false
+        : typeof loggedOut === 'boolean' ? !loggedOut : loggedIn
     const result: VideoInfo = {
         ...normalizeYtDlp(json),
         _client: successfulClient,
-        logged_in: loggedIn,
+        logged_in: playerLoggedIn,
+        watch_logged_in: loggedIn,
         has_auth_cookies: hasAuthCookies
+    }
+    if (sabrEndpoint) {
+        registerSabr(result.formats, sabrFormats, {
+            videoId, serverAbrStreamingUrl: sabrEndpoint.url,
+            videoPlaybackUstreamerConfig: ustreamer, poToken: generatedPoToken,
+            clientInfo: { clientName: 1, clientVersion: ytcfg.INNERTUBE_CLIENT_VERSION }, userAgent: headers['User-Agent']!
+        })
     }
     return result
 }
 
 // The session fields are filled in by getVideoInfo, which is where the watch page
 // config and the cookie jar are in scope.
-function normalizeYtDlp(json: any): Omit<VideoInfo, 'logged_in' | 'has_auth_cookies'> {
+function normalizeYtDlp(json: any): Omit<VideoInfo, 'logged_in' | 'watch_logged_in' | 'has_auth_cookies'> {
     const vd = json.videoDetails || {}
     const mf = json.microformat?.playerMicroformatRenderer || {}
     const formats: YouTubeFormat[] = []
@@ -872,12 +901,19 @@ function untube(idOrUrl: string, options: UntubeOptions = {}): PassThrough {
     (async () => {
         try {
             const info = await getVideoInfo(idOrUrl, options);
+            if (stream.destroyed) return
             const format = chooseFormat(info.formats, {
                 quality: options.format,
                 filter: options.filter
             });
 
             stream.emit('info', info, format);
+
+            if (stream.destroyed) return
+            if (format.protocol === 'sabr') {
+                await downloadSabr(format, stream, options.proxy, options.signal)
+                return
+            }
 
             const baseHeaders: Record<string, string> = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -931,7 +967,7 @@ function untube(idOrUrl: string, options: UntubeOptions = {}): PassThrough {
             }
 
         } catch (err) {
-            stream.emit('error', err);
+            if (!stream.destroyed) stream.destroy(err as Error);
         }
     })();
 
