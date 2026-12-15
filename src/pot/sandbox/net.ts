@@ -188,6 +188,11 @@ export interface HttpOptions {
   /** Observe the process's traffic. Retries and redirects are visible here too. */
   interceptors?: HttpInterceptor[];
   log?: (level: "debug" | "info" | "warn" | "error", message: string) => void;
+  /**
+   * Cancels host-issued bootstrapping traffic (a one-shot PO mint), not the long-lived page.
+   * Every request still gets its own 30-second ceiling.
+   */
+  signal?: AbortSignal;
 }
 
 function headerLookup(headers: readonly [string, string][], name: string): string | undefined {
@@ -207,11 +212,13 @@ export class SandboxHttp {
 
   private readonly interceptors: HttpInterceptor[];
   private readonly log: (level: "debug" | "info" | "warn" | "error", message: string) => void;
+  private readonly signal: AbortSignal | undefined;
 
   constructor(opts: HttpOptions = {}) {
     this.dispatcher = opts.dispatcher;
     this.interceptors = opts.interceptors ? [...opts.interceptors] : [];
     this.log = opts.log ?? (() => {});
+    this.signal = opts.signal;
   }
 
   use(interceptor: HttpInterceptor): void {
@@ -281,6 +288,9 @@ export class SandboxHttp {
       redirect: "follow",
       dispatcher: this.dispatcher,
     };
+    if (this.signal) {
+      init.signal = AbortSignal.any([this.signal, AbortSignal.timeout(30_000)]);
+    }
     if (req.bodyB64 !== null && req.bodyB64 !== "") {
       init.body = Buffer.from(req.bodyB64, "base64");
     }
