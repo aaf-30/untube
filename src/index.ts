@@ -269,15 +269,22 @@ export interface GetVideoInfoOptions {
  * @returns Promise<VideoInfo>
  */
 async function getVideoInfo(idOrUrl: string, options: GetVideoInfoOptions = {}): Promise<VideoInfo> {
+    return extractInfo(idOrUrl, options)
+}
+
+async function extractInfo(idOrUrl: string, options: GetVideoInfoOptions, signal?: AbortSignal, retrySabr = false): Promise<VideoInfo> {
+    signal?.throwIfAborted()
     const dispatcher = options.proxy ? new ProxyAgent(options.proxy) : undefined
     try {
-        return await getVideoInfoAttempt(idOrUrl, options, { refreshed: new Set(), rejected: new Set() }, dispatcher)
+        return await getVideoInfoAttempt(idOrUrl, options, { signal, retrySabr, refreshed: new Set(), rejected: new Set() }, dispatcher)
     } finally {
         await dispatcher?.destroy().catch(() => {})
     }
 }
 
 interface ExtractionAttempts {
+    signal?: AbortSignal
+    retrySabr: boolean
     refreshed: Set<string>
     rejected: Set<string>
     hasAuthCookies?: boolean
@@ -308,7 +315,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
         headers['Cookie'] = cookieString
     }
 
-    const pageRes = await fetch(watchUrl, { headers, dispatcher } as any)
+    const pageRes = await fetch(watchUrl, { headers, dispatcher, signal: attempts.signal } as any)
     const pageHtml = await (pageRes as any).text()
 
     const setCookies = (pageRes.headers as any).getSetCookie()
@@ -419,7 +426,8 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
             }
         }
         const clientVisitorData: string | undefined = visitorData
-        if (clientKey !== 'visionos') {
+        // Native WEB SABR mints a fresh video token only when playback starts.
+        if (clientKey === 'mweb' || (clientKey === 'web' && options.potProviderUrl)) {
             // GVS tokens use the video ID during the experiment, the account Data Sync
             // ID when authenticated, and visitor data for guests. Cookies alone do not
             // make a visitor-bound token valid for an account session.
@@ -436,16 +444,18 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
                     : 'A GVS PO token for guest playback requires visitor data, but YouTube did not provide it')
             }
             if (options.potProviderUrl) {
-                const pot = await getPoToken(options.potProviderUrl, binding, dispatcher, options.proxy)
+                const pot = attempts.retrySabr
+                    ? await fetchPoToken(resolvePotEndpoint(options.potProviderUrl), binding, dispatcher)
+                    : await getPoToken(options.potProviderUrl, binding, dispatcher, options.proxy)
                 if (pot) {
                     generatedPoToken = pot.poToken
                 }
             } else {
                 generatedPoToken = await getLocalPoToken(binding, options.proxy)
             }
-        }
-        if (clientKey !== 'visionos' && !generatedPoToken) {
-            throw new Error('A GVS PO token is required for this client, but the provider returned no token or the content binding is missing')
+            if (!generatedPoToken) {
+                throw new Error('A GVS PO token is required for this client, but the provider returned no token or the content binding is missing')
+            }
         }
         if (clientKey === 'web') {
             json = { ...initialPlayerResponse, streamingData: { adaptiveFormats: sabrFormats } }
@@ -557,7 +567,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
         const playerUrl = ytcfg.PLAYER_JS_URL ? `https://www.youtube.com${ytcfg.PLAYER_JS_URL}` : 'https://www.youtube.com/s/player/74edf1a3/player_es6.vflset/en_US/base.js'
         if (globalPreprocessedPlayerCache.has(playerUrl)) return globalPreprocessedPlayerCache.get(playerUrl)
 
-        const res = await fetch(playerUrl, { dispatcher } as any)
+        const res = await fetch(playerUrl, { dispatcher, signal: attempts.signal } as any)
         const baseJs = await (res as any).text()
 
         const input = { type: 'player', player: baseJs, requests: [], output_preprocessed: true }
@@ -900,7 +910,7 @@ function untube(idOrUrl: string, options: UntubeOptions = {}): PassThrough {
 
     (async () => {
         try {
-            const info = await getVideoInfo(idOrUrl, options);
+            const info = await extractInfo(idOrUrl, options, options.signal);
             if (stream.destroyed) return
             const format = chooseFormat(info.formats, {
                 quality: options.format,
@@ -911,7 +921,10 @@ function untube(idOrUrl: string, options: UntubeOptions = {}): PassThrough {
 
             if (stream.destroyed) return
             if (format.protocol === 'sabr') {
-                await downloadSabr(format, stream, options.proxy, options.signal)
+                await downloadSabr(format, stream, options.proxy, options.signal, async signal => {
+                    const fresh = await extractInfo(info.id, options, signal, true)
+                    return fresh.formats
+                })
                 return
             }
 

@@ -141,11 +141,9 @@ stream.pipe(fs.createWriteStream('video.mp4'));
 | `proxy` | `string` | `undefined` | Proxy URL (HTTP/HTTPS). |
 | `cookies` | `string \| RawCookie` | `undefined` | Path to Netscape cookie file or `RawCookie` instance. Cookie files are updated in place with rotations/deletions from YouTube's `Set-Cookie` responses. |
 | `client` | `string` | `undefined` | Force a specific InnerTube client (`visionos`, `mweb`). Defaults to trying them in that order. |
-| `potProviderUrl` | `string` | `undefined` | Optional bgutil-compatible PO token provider. Accepts either a base URL (e.g. `http://127.0.0.1:4416`) or the full `/get_pot` endpoint. **When omitted, tokens are minted in-process** and cached in memory. |
+| `potProviderUrl` | `string` | `undefined` | Optional bgutil-compatible PO token provider. Accepts either a base URL (e.g. `http://127.0.0.1:4416`) or the full `/get_pot` endpoint. When omitted, tokens are minted in-process. |
 
-> **Note on PO tokens:** `mweb` and `web` need a PO token for playback. A successful `visionos` request skips the minter. Token minting runs in-process by default: the first call that needs one costs a few seconds (it boots a sandbox and evaluates YouTube's BotGuard interpreter), and later calls reuse the cached token or mint in well under a second. `closeMinter()` releases all local minter sessions if you want the process to exit promptly. Local minting uses the configured `proxy`; sessions and token caches are separated by proxy URL. Integrity tokens refresh before their reported expiry, and cached PO tokens never outlive that expiry.
-
-GVS tokens for `mweb` and `web` bind to the video ID when YouTube enables the content-token experiment, otherwise to the full account Data Sync ID for logged-in sessions or visitor data for guests. Missing account binding fails explicitly instead of minting a guest token. Provider binding echoes must match the requested binding and never replace visitor data.
+A successful `visionos` request skips token generation. For `mweb`, local sessions and tokens are cached per proxy. Call `closeMinter()` to release those sessions. Local WEB SABR downloads create a fresh video-bound token at playback time. Metadata requests alone do not start the local SABR minter.
 
 For direct formats, `getVideoInfo()` probes a final media URL after signature solving and token attachment. If the CDN returns 403 for `mweb`, it discards cached tokens for that proxy, resets the local minter, and retrieves fresh metadata once. A repeated 403 fails or falls back to another available client. Minting failures on `mweb` now reject the request instead of returning URLs without a PO token. Network errors during the probe remain best-effort.
 
@@ -153,10 +151,10 @@ For direct formats, `getVideoInfo()` probes a final media URL after signature so
 
 ## SABR Downloads
 
-> [!WARNING]
-> **SABR is experimental for long videos.** Downloads may slow to playback speed or stall. In a test with a 10-minute 35-second video, downloads stalled after the first 60-70 seconds of media. The tests ended before we could confirm whether the downloads would resume.
->
-> For faster downloads, try direct URLs first (omit `sabr`). If you use SABR, set a timeout appropriate for the full download (for example, `signal: AbortSignal.timeout(120_000)` for two minutes) and handle retries in your application.
+SABR runs in Node.js using TypeScript and npm dependencies. It requires no Python, yt-dlp, Deno, or FFmpeg installation. Each call returns one track. Your application handles merging if needed.
+
+> [!IMPORTANT]
+> SABR buffers one track on temporary disk before delivering bytes. Allow enough space for the track and set any timeout to cover the entire download. The downloader checks the last segment and compares the byte count when YouTube supplies a size. Rejected or incomplete transfers get up to three attempts in total. If none succeeds, the stream emits an error.
 
 Pass **`sabr: true`** to `untube()` or `untube.getVideoInfo()` to force WEB SABR playback for on-demand videos. This option overrides `client`. Cookies are optional.
 
@@ -167,22 +165,24 @@ Pass **`sabr: true`** to `untube()` or `untube.getVideoInfo()` to force WEB SABR
 
 ### Download audio or video
 
-This example saves AAC audio (itag 140). To save a video-only MP4 from the same sample, change the format to `'160'` and the filename to `video.mp4`. Available itags vary by video.
+This example saves separate AAC and H.264 tracks from a 635-second video. Available itags vary by video.
 
 ```js
 import untube from 'untube'
 import { createWriteStream } from 'node:fs'
 import { pipeline } from 'node:stream/promises'
 
-try {
-    const audio = untube('jNQXAC9IVRw', { sabr: true, format: '140' })
-    await pipeline(audio, createWriteStream('audio.m4a'))
-} finally {
-    await untube.closeMinter()
+for (const [format, file] of [['140', 'audio.m4a'], ['160', 'video.mp4']]) {
+    const track = untube('aqz-KE-bpKQ', {
+        sabr: true,
+        format,
+        signal: AbortSignal.timeout(300_000)
+    })
+    await pipeline(track, createWriteStream(file))
 }
 ```
 
-When `format.protocol === 'sabr'`, `format.url` is a shared streaming endpoint. Use `untube()` to handle the protocol. Each download outputs one track. Video downloads also receive and discard companion audio. SABR uses its own streaming mode and does not emit percentage progress. Live streams are unsupported.
+When `format.protocol === 'sabr'`, `format.url` is a shared streaming endpoint. Use `untube()` to handle the protocol. Each download outputs one track. Video downloads also receive and discard companion audio. The `mode` option applies to direct downloads only. SABR does not emit percentage progress. Live streams are unsupported.
 
 ### Signed-in playback and format discovery
 
@@ -213,7 +213,7 @@ try {
 
 ### Manual fallback after a soft block
 
-Your application controls retries. This example retries audio extraction once with SABR when the direct clients report a soft block. Other errors propagate to the caller.
+Your application decides when to switch protocols. This example retries audio extraction once with SABR when the direct clients report a soft block. Other errors propagate to the caller.
 
 ```js
 import untube from 'untube'
@@ -238,7 +238,11 @@ try {
 
 ### Testing SABR locally
 
-Run `node scripts/test-sabr.mjs` after building to test audio and video against YouTube. Pass a cookie file as the first argument to test a signed-in session without modifying the file.
+After `npm run build`, run `node dev-test/test-sabr-options.mjs` and `node dev-test/test-sabr-file-offline.mjs` to check protocol selection, retries, cancellation and cleanup offline.
+
+Run `node dev-test/test-sabr-file.mjs` to check both tracks of the 635-second sample against their expected sizes and final packet timestamps. Only this integration test requires FFprobe. An optional cookie file argument enables a read-only login test.
+
+Run `node dev-test/test-sabr.mjs` to test audio and video against YouTube. Pass a cookie file as the first argument to test a signed-in session without modifying the file.
 
 ## Format Selection & Merging
 
@@ -401,7 +405,7 @@ The sandbox scripts in `assets/` are inlined into `src/pot/sandbox/assets.genera
 time. That file is generated and not committed, so after editing `assets/page/*.js` or
 `assets/vendor/*.js`, run `npm run build` again to embed the new source in `dist/`.
 
-There is no automated test suite; `dev-test/` holds scratch scripts used during development.
+See [Testing SABR locally](#testing-sabr-locally) for the automated checks. `dev-test/` holds development scripts.
 
 ## Disclaimer
 
@@ -414,7 +418,8 @@ This project is licensed under the [GPL-3.0-or-later](LICENSE).
 It was Unlicense (public domain) up to and including 3.1.0. PO token minting is implemented
 in-process from 4.0.0 on, which brings in code that cannot be relicensed permissively:
 
-- `src/pot/**` — ported from the author's `ytapi` experiment, itself derived from YMusicV4.
+- Native SABR playback adapts the [yt-dlp-sabr-googlevideo](https://github.com/tsukumijima/yt-dlp-sabr-googlevideo) approach by tsukumi ([MIT notice](assets/yt-dlp-sabr-googlevideo-LICENSE.txt)).
+- The `mweb` minter in `src/pot/` was ported from the author's `ytapi` experiment, itself derived from YMusicV4.
 - `assets/vendor/*.js` — vendored from [YMusicV4](https://github.com/ymusic-io/YMusicV4), which is
   GPL-3.0. Shipped read-only.
 
