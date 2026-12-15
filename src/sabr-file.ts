@@ -7,7 +7,7 @@ import { finished, pipeline } from 'node:stream/promises'
 
 export class RetryPlayback extends Error {}
 
-type Transfer = (file: WriteStream, signal: AbortSignal, attempt: number) => Promise<void>
+type Transfer = (file: WriteStream, signal: AbortSignal, attempt: number, received: (bytes: number) => void) => Promise<void>
 
 // Restart a failed session in a truncated file. Never replay a partial track to the caller.
 export async function deliverTrack(output: PassThrough, expected: number | null, signal: AbortSignal | undefined,
@@ -26,13 +26,36 @@ export async function deliverTrack(output: PassThrough, expected: number | null,
             const file = createWriteStream(path, { signal: active, flags: 'w', mode: 0o600 })
             const closed = finished(file, { cleanup: true }).catch(error => error)
             try {
-                await transfer(file, active, attempt)
+                let downloadedBytes = 0
+                let lastPercent = 0
+                let lastUpdate = Date.now()
+                const totalBytes = expected && expected > 0 ? expected : null
+                const report = (percent: number | null) => {
+                    if (!active.aborted) output.emit('progress', { percent, downloadedBytes, totalBytes, attempt })
+                }
+                report(totalBytes ? 0 : null)
+                active.throwIfAborted()
+                await transfer(file, active, attempt, bytes => {
+                    downloadedBytes += bytes
+                    // Reserve 100% for the verified file, even if the last chunk arrived.
+                    if (totalBytes) {
+                        const percent = Math.min(99, Math.floor(downloadedBytes * 100 / totalBytes))
+                        if (percent === lastPercent) return
+                        lastPercent = percent
+                        report(percent)
+                    } else if (Date.now() - lastUpdate >= 250) {
+                        lastUpdate = Date.now()
+                        report(null)
+                    }
+                })
                 const error = await closed
                 if (error) throw error
                 const { size } = await stat(path)
                 if (!size || (expected && size !== expected)) {
                     throw new RetryPlayback(`Incomplete SABR track: received ${size} bytes, expected ${expected ?? 'non-empty media'}`)
                 }
+                downloadedBytes = size
+                report(100)
                 break
             } catch (error) {
                 active.throwIfAborted()

@@ -31,7 +31,7 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
     const wanted = initial.selected
     const dispatcher = proxy ? new ProxyAgent(proxy) : undefined
     try {
-        await deliverTrack(output, format.filesize, signal, async (file, active, attempt) => {
+        await deliverTrack(output, format.filesize, signal, async (file, active, attempt, received) => {
             let track = initial
             if (attempt > 1) {
                 const fresh = (await refresh(active)).map(lookup).find(({ selected: f }) =>
@@ -79,6 +79,13 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
                 type WebStream = Parameters<typeof Readable.fromWeb>[0]
                 if (!selected.hasAudio) Readable.fromWeb(audioStream as WebStream).on('error', fail).resume()
                 const source = Readable.fromWeb((selected.hasAudio ? audioStream : videoStream) as WebStream)
+                source.on('data', (chunk: Buffer) => {
+                    try {
+                        received(chunk.byteLength)
+                    } catch (error) {
+                        source.destroy(error as Error)
+                    }
+                })
                 await pipeline(source, file, { signal: active })
                 if (failure) throw failure
                 if (!receivedEnd) throw new RetryPlayback('Missing final SABR segment')

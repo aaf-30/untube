@@ -7,7 +7,7 @@ import { filterFormats, sortFormats, chooseFormat, extractVideoId, FilterFunctio
 import { PassThrough, Readable } from 'node:stream'
 import { createReadStream } from 'node:fs'
 import fs from 'node:fs/promises'
-import { downloadVideoParallel } from './downloader.js'
+import { downloadVideoParallel, type DownloadProgress } from './downloader.js'
 import { ytmusic, YTMusicSearchResult, SearchYTMusicOptions, YTMusicTrackInfo, getTrackInfo } from './ytmusic.js'
 import { mintLocalPoTokenWithExpiry, resetLocalMinter, closeMinter } from './pot/local.js'
 
@@ -884,7 +884,11 @@ function normalizeYtDlp(json: any): Omit<VideoInfo, 'logged_in' | 'watch_logged_
     }
 }
 
+export type { DownloadProgress }
+
 export interface UntubeOptions extends GetVideoInfoOptions {
+    /** Same updates as the progress event for parallel and SABR downloads. */
+    onProgress?: (progress: DownloadProgress) => void
     /**
      * Quality selection. Can be one of:
      * 'highest', 'lowest', 'highestaudio', 'lowestaudio', 'highestvideo', 'lowestvideo'.
@@ -899,7 +903,7 @@ export interface UntubeOptions extends GetVideoInfoOptions {
 /**
  * Downloads a YouTube video and returns a readable stream.
  * Emits 'info' with VideoInfo and the selected format.
- * Emits 'progress' with download percentage (only available in 'parallel' mode).
+ * Emits 'progress' for parallel and SABR downloads.
  * 
  * @param idOrUrl - A YouTube video ID or a video URL
  * @param options - Options for fetching info and selecting format
@@ -907,6 +911,7 @@ export interface UntubeOptions extends GetVideoInfoOptions {
  */
 function untube(idOrUrl: string, options: UntubeOptions = {}): PassThrough {
     const stream = new PassThrough();
+    if (options.onProgress) stream.on('progress', options.onProgress);
 
     (async () => {
         try {

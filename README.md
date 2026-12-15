@@ -105,7 +105,7 @@ stream.on('info', (info, format) => {
 });
 
 stream.on('progress', (progress) => {
-    // Progress event is only available in 'parallel' mode (default)
+    // Available for parallel and SABR downloads
     console.log(`Progress: ${progress.percent}% (${progress.downloadedBytes} bytes)`);
 });
 
@@ -128,6 +128,7 @@ stream.pipe(fs.createWriteStream('video.mp4'));
 | :--- | :--- | :--- | :--- |
 | `format` | `string` | `'highest'` | Quality preset (e.g., `'highestaudio'`, `'1080p'`) or specific `itag`. |
 | `filter` | `string \| function` | `undefined` | Filter formats (e.g., `'audioonly'`, `'videoonly'`). |
+| `onProgress` | `(progress: DownloadProgress) => void` | `undefined` | Receive the same updates as the `progress` event for parallel and SABR downloads. |
 | `mode` | `'parallel' \| 'sequential'` | `'parallel'` | Download strategy. `'parallel'` is faster; `'sequential'` is better for live playback. |
 | `sabr` | `boolean` | `false` | Force WEB SABR playback. Overrides `client`. |
 | `proxy` | `string` | `undefined` | Proxy URL (HTTP/HTTPS). |
@@ -176,13 +177,18 @@ for (const [format, file] of [['140', 'audio.m4a'], ['160', 'video.mp4']]) {
     const track = untube('aqz-KE-bpKQ', {
         sabr: true,
         format,
+        onProgress({ attempt, percent, downloadedBytes }) {
+            console.log(file, attempt, percent == null ? `${downloadedBytes} bytes` : `${percent}%`)
+        },
         signal: AbortSignal.timeout(300_000)
     })
     await pipeline(track, createWriteStream(file))
 }
 ```
 
-When `format.protocol === 'sabr'`, `format.url` is a shared streaming endpoint. Use `untube()` to handle the protocol. Each download outputs one track. Video downloads also receive and discard companion audio. The `mode` option applies to direct downloads only. SABR does not emit percentage progress. Live streams are unsupported.
+When `format.protocol === 'sabr'`, `format.url` is a shared streaming endpoint. Use `untube()` to handle the protocol. Each download outputs one track. Video downloads also receive and discard companion audio. The `mode` option applies to direct downloads only. Live streams are unsupported.
+
+SABR reports progress while downloading the selected track to temporary storage. Use either `onProgress` or `track.on('progress', callback)`. Each retry increments `attempt` and resets `downloadedBytes`. When the size is unknown, `totalBytes` and intermediate `percent` values are `null`. A 100% update means the track passed verification. Await `pipeline()` for the destination file to finish writing.
 
 ### Signed-in playback and format discovery
 

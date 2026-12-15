@@ -13,9 +13,11 @@ const CONCURRENCY = 20
 const RETRY_LIMIT = 3
 
 export interface DownloadProgress {
-  percent: number;
-  downloadedBytes: number;
-  totalBytes: number;
+  downloadedBytes: number
+  totalBytes: number | null
+  percent: number | null
+  /** One-based playback attempt for SABR downloads. */
+  attempt?: number
 }
 
 export async function downloadVideoParallel(
