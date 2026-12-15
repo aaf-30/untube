@@ -236,14 +236,6 @@ try {
 }
 ```
 
-### Testing SABR locally
-
-After `npm run build`, run `node dev-test/test-sabr-options.mjs` and `node dev-test/test-sabr-file-offline.mjs` to check protocol selection, retries, cancellation and cleanup offline.
-
-Run `node dev-test/test-sabr-file.mjs` to check both tracks of the 635-second sample against their expected sizes and final packet timestamps. Only this integration test requires FFprobe. An optional cookie file argument enables a read-only login test.
-
-Run `node dev-test/test-sabr.mjs` to test audio and video against YouTube. Pass a cookie file as the first argument to test a signed-in session without modifying the file.
-
 ## Format Selection & Merging
 
 > **⚠️ Important Note on Video & Audio:**  
@@ -405,7 +397,6 @@ The sandbox scripts in `assets/` are inlined into `src/pot/sandbox/assets.genera
 time. That file is generated and not committed, so after editing `assets/page/*.js` or
 `assets/vendor/*.js`, run `npm run build` again to embed the new source in `dist/`.
 
-See [Testing SABR locally](#testing-sabr-locally) for the automated checks. `dev-test/` holds development scripts.
 
 ## Disclaimer
 

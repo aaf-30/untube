@@ -1,11 +1,7 @@
 node_modules/
 dist/
 src/pot/sandbox/assets.generated.ts
-dev-test/*
-!dev-test/test-sabr.mjs
-!dev-test/test-sabr-options.mjs
-!dev-test/test-sabr-file.mjs
-!dev-test/test-sabr-file-offline.mjs
+dev-test/
 *.log
 .env
 cookies.txt
