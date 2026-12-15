@@ -154,6 +154,8 @@ For direct formats, `getVideoInfo()` probes a final media URL after signature so
 
 SABR runs in Node.js using TypeScript and npm dependencies. It requires no Python, yt-dlp, Deno, or FFmpeg installation. Each call returns one track. Your application handles merging if needed.
 
+The SABR token minter loads jsdom lazily and redirects the one module path jsdom resolves at load time, so a bundle produced by `bun build` or esbuild also works on a machine without `node_modules`.
+
 > [!IMPORTANT]
 > SABR buffers one track on temporary disk before delivering bytes. Allow enough space for the track and set any timeout to cover the entire download. The downloader checks the last segment and compares the byte count when YouTube supplies a size. Rejected or incomplete transfers get up to three attempts in total. If none succeeds, the stream emits an error.
 

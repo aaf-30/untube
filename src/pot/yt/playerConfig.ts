@@ -261,21 +261,6 @@ function extractInlineScripts(html: string): string[] {
   return out;
 }
 
-/** The BotGuard challenge alone, for callers that mint without booting `base.js`. */
-export function parseBgChallenge(html: string): BgChallenge | null {
-  const bg = parseYtAtN(html);
-  if (!bg || typeof bg["program"] !== "string") return null;
-  const challenge: BgChallenge = {
-    program: bg["program"] as string,
-    globalName: String(bg["globalName"] ?? "trayride"),
-  };
-  const interpJs = unwrapTru(bg["interpreterJavascript"]);
-  const interpUrl = unwrapTru(bg["interpreterUrl"]) || unwrapTru(bg["interpreterSafeUrl"]);
-  if (interpJs) challenge.interpreterJavascript = interpJs;
-  if (interpUrl) challenge.interpreterUrl = interpUrl;
-  return challenge;
-}
-
 /** Null when the homepage carries no BotGuard program or player jsUrl. */
 export function parsePlayerConfig(html: string): PlayerConfig | null {
   const ytcfg = parseYtcfg(html);
@@ -284,10 +269,19 @@ export function parsePlayerConfig(html: string): PlayerConfig | null {
     ytcfgField(html, "EVENT_ID");
   if (eventId && ytcfg["EVENT_ID"] === undefined) ytcfg["EVENT_ID"] = eventId;
 
-  const challenge = parseBgChallenge(html);
-  if (!challenge) return null;
+  const bg = parseYtAtN(html);
+  if (!bg || typeof bg["program"] !== "string") return null;
   const jsUrl = extractJsUrl(ytcfg, html);
   if (!jsUrl || !eventId) return null;
+
+  const challenge: BgChallenge = {
+    program: bg["program"] as string,
+    globalName: String(bg["globalName"] ?? "trayride"),
+  };
+  const interpJs = unwrapTru(bg["interpreterJavascript"]);
+  const interpUrl = unwrapTru(bg["interpreterUrl"]) || unwrapTru(bg["interpreterSafeUrl"]);
+  if (interpJs) challenge.interpreterJavascript = interpJs;
+  if (interpUrl) challenge.interpreterUrl = interpUrl;
 
   return {
     ytcfg,
