@@ -31,7 +31,12 @@ export async function deliverTrack(output: PassThrough, expected: number | null,
                 let lastUpdate = Date.now()
                 const totalBytes = expected && expected > 0 ? expected : null
                 const report = (percent: number | null) => {
-                    if (!active.aborted) output.emit('progress', { percent, downloadedBytes, totalBytes, attempt })
+                    if (active.aborted) return
+                    try {
+                        output.emit('progress', { percent, downloadedBytes, totalBytes, attempt })
+                    } catch (error) {
+                        console.error(error)
+                    }
                 }
                 report(totalBytes ? 0 : null)
                 active.throwIfAborted()

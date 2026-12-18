@@ -17,12 +17,28 @@ interface Attestation {
     } }
 }
 
-/** A separate document per playback. No watch cookies or changes to Node's globals. */
-export async function mintSabrToken(videoId: string, signal: AbortSignal, dispatcher?: Dispatcher) {
+export interface SabrMinter {
+    /** Mints a fresh video-bound token for the playback this minter belongs to. */
+    mint(): Promise<Uint8Array>
+    /** Releases the jsdom window and VM holding the BotGuard interpreter. */
+    close(): void
+}
+
+/**
+ * Creates a BotGuard minter for one playback. The minter stays alive so SabrStream can
+ * replace the PO token when YouTube asks for re-attestation mid-stream. No changes to
+ * Node's globals or watch cookies are made; a cookie string, when supplied, is only sent
+ * to YouTube's own origins (never to the interpreter CDN or Google hosts).
+ */
+export async function createSabrMinter(videoId: string, signal: AbortSignal, dispatcher?: Dispatcher,
+    cookie?: string): Promise<SabrMinter> {
     const { JSDOM, VirtualConsole } = await loadJsdom()
     async function request(url: URL | string, init: RequestInit = {}) {
+        const host = new URL(url, home).hostname
+        const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) }
+        if (cookie && (host === 'youtube.com' || host.endsWith('.youtube.com'))) headers.cookie = cookie
         const response = await fetch(url, {
-            ...init, dispatcher, redirect: 'error',
+            ...init, headers, dispatcher, redirect: 'error',
             signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)])
         })
         if (!response.ok) {
@@ -63,10 +79,18 @@ export async function mintSabrToken(videoId: string, signal: AbortSignal, dispat
         if (!Array.isArray(result) || typeof result[0] !== 'string') throw new Error('Missing WEB integrity token')
         // The VM and Node have separate typed-array constructors.
         const mint = await create(win.Uint8Array.from(Buffer.from(result[0], 'base64url')))
-        const token = await mint(win.Uint8Array.from(Buffer.from(videoId)))
-        if (!token?.byteLength) throw new Error('Empty SABR playback token')
-        return Buffer.from(token).toString('base64url')
-    } finally {
+        return {
+            async mint() {
+                const token = await mint(win.Uint8Array.from(Buffer.from(videoId)))
+                if (!token?.byteLength) throw new Error('Empty SABR playback token')
+                return new Uint8Array(token)
+            },
+            close() {
+                dom.window.close()
+            }
+        }
+    } catch (error) {
         dom.window.close()
+        throw error
     }
 }

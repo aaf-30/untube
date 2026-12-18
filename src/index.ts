@@ -733,7 +733,9 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
         registerSabr(result.formats, sabrFormats, {
             videoId, serverAbrStreamingUrl: sabrEndpoint.url,
             videoPlaybackUstreamerConfig: ustreamer, poToken: generatedPoToken,
-            clientInfo: { clientName: 1, clientVersion: ytcfg.INNERTUBE_CLIENT_VERSION }, userAgent: headers['User-Agent']!
+            clientInfo: { clientName: 1, clientVersion: ytcfg.INNERTUBE_CLIENT_VERSION }, userAgent: headers['User-Agent']!,
+            cookie: cm.getCookieString('https://www.youtube.com/') || undefined,
+            isPostLiveDvr: initialPlayerResponse.videoDetails?.isPostLiveDvr === true
         })
     }
     return result

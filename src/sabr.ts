@@ -1,16 +1,23 @@
 import { SabrStream, type SabrStreamConfig } from 'googlevideo/sabr-stream'
+import type { SabrFormat } from 'googlevideo/shared-types'
 import { buildSabrFormat, EnabledTrackTypes } from 'googlevideo/utils'
 import { Readable, type PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { ProxyAgent } from 'undici'
+import { fetch as undiciFetch, Headers as UndiciHeaders, ProxyAgent } from 'undici'
 import { deliverTrack, RetryPlayback } from './sabr-file.js'
+import type { SabrMinter } from './pot/sabr.js'
 import type { YouTubeFormat } from './index.js'
 
-type Session = Omit<SabrStreamConfig, 'fetchFunction'> & { userAgent: string }
+type Session = Omit<SabrStreamConfig, 'fetchFunction'> & {
+    userAgent: string
+    cookie?: string
+    isPostLiveDvr?: boolean
+}
 const tracks = new WeakMap<YouTubeFormat, { session: Session, index: number }>()
 
 // Keep playback credentials out of serialized VideoInfo and preserve duplicate itags.
 export function registerSabr(formats: YouTubeFormat[], raw: Parameters<typeof buildSabrFormat>[0][], config: Omit<Session, 'formats'>) {
+    if (formats.length !== raw.length) throw new Error('SABR format metadata mismatch')
     const session = { ...config, formats: raw.map(buildSabrFormat) }
     formats.forEach((format, index) => {
         format.protocol = 'sabr'
@@ -25,35 +32,100 @@ function lookup(format: YouTubeFormat) {
     return { session: track.session, selected: track.session.formats[track.index]! }
 }
 
+function sameTrack(a: SabrFormat, b: SabrFormat) {
+    return a.itag === b.itag && a.audioTrackId === b.audioTrackId && a.isDrc === b.isDrc &&
+        a.isVb === b.isVb && a.xtags === b.xtags && a.mimeType === b.mimeType &&
+        a.contentLength === b.contentLength
+}
+
 export async function downloadSabr(format: YouTubeFormat, output: PassThrough, proxy: string | undefined,
     signal: AbortSignal | undefined, refresh: (signal: AbortSignal) => Promise<YouTubeFormat[]>) {
     const initial = lookup(format)
     const wanted = initial.selected
     const dispatcher = proxy ? new ProxyAgent(proxy) : undefined
+    const refreshed = async (active: AbortSignal) => {
+        let formats: YouTubeFormat[]
+        try {
+            formats = await refresh(active)
+        } catch (error) {
+            active.throwIfAborted()
+            throw new RetryPlayback('Failed to refresh SABR playback session', { cause: error })
+        }
+        const fresh = formats.map(lookup).find(({ selected }) => sameTrack(selected, wanted))
+        if (!fresh) throw new Error('Selected SABR track changed during retry')
+        return fresh
+    }
     try {
         await deliverTrack(output, format.filesize, signal, async (file, active, attempt, received) => {
-            let track = initial
-            if (attempt > 1) {
-                const fresh = (await refresh(active)).map(lookup).find(({ selected: f }) =>
-                    f.itag === wanted.itag && f.audioTrackId === wanted.audioTrackId &&
-                    f.isDrc === wanted.isDrc && f.mimeType === wanted.mimeType &&
-                    f.contentLength === wanted.contentLength)
-                if (!fresh) throw new Error('Selected SABR track changed during retry')
-                track = fresh
-            }
+            const track = attempt > 1 ? await refreshed(active) : initial
             const { session, selected } = track
-            const poToken = session.poToken ??
-                await (await import('./pot/sabr.js')).mintSabrToken(session.videoId, active, dispatcher)
-            active.throwIfAborted()
-            const sabr = new SabrStream({
-                ...session, poToken,
-                fetchFunction: (url, init) => {
-                    const headers = new Headers(init?.headers)
-                    headers.set('user-agent', session.userAgent)
-                    headers.set('origin', 'https://www.youtube.com')
-                    return fetch(url, { ...init, headers, dispatcher } as RequestInit)
+            let minter: SabrMinter | undefined
+            const mint = async () => {
+                try {
+                    minter ??= await (await import('./pot/sabr.js')).createSabrMinter(
+                        session.videoId, active, dispatcher, session.cookie)
+                    return await minter.mint()
+                } catch (error) {
+                    active.throwIfAborted()
+                    throw new RetryPlayback('Failed to mint SABR playback token', { cause: error })
                 }
-            })
+            }
+            let initialTokenBytes: Uint8Array | undefined
+            let poToken: string
+            if (session.poToken) {
+                poToken = session.poToken
+                initialTokenBytes = new Uint8Array(Buffer.from(poToken, 'base64url'))
+            } else {
+                initialTokenBytes = await mint()
+                poToken = Buffer.from(initialTokenBytes).toString('base64url')
+            }
+            active.throwIfAborted()
+            let sabr: SabrStream
+            try {
+                sabr = new SabrStream({
+                    ...session, poToken,
+                    fetchFunction: (url, init) => {
+                        const headers = new UndiciHeaders(init?.headers as Record<string, string> | undefined)
+                        headers.set('user-agent', session.userAgent)
+                        headers.set('origin', 'https://www.youtube.com')
+                        return undiciFetch(url as unknown as string | URL, { ...init, headers, dispatcher } as Parameters<typeof undiciFetch>[1]) as unknown as ReturnType<typeof fetch>
+                    },
+                    callbacks: {
+                        onMintPoToken: async () => {
+                            // SabrStream asks for a token as soon as playback starts; answer that
+                            // first call with the token the first request already carries.
+                            if (initialTokenBytes) {
+                                const token = initialTokenBytes
+                                initialTokenBytes = undefined
+                                return token
+                            }
+                            if (session.poToken) {
+                                // Provider-minted tokens are refreshed through the provider.
+                                try {
+                                    const fresh = await refreshed(active)
+                                    if (fresh.session.poToken) {
+                                        return new Uint8Array(Buffer.from(fresh.session.poToken, 'base64url'))
+                                    }
+                                } catch (error) {
+                                    if (active.aborted) throw error
+                                }
+                                return new Uint8Array(Buffer.from(session.poToken, 'base64url'))
+                            }
+                            return mint()
+                        },
+                        onReloadPlayerResponse: async () => {
+                            const fresh = await refreshed(active)
+                            return {
+                                serverAbrStreamingUrl: fresh.session.serverAbrStreamingUrl,
+                                videoPlaybackUstreamerConfig: fresh.session.videoPlaybackUstreamerConfig
+                            }
+                        }
+                    }
+                })
+            } catch (error) {
+                minter?.close()
+                throw error
+            }
             let receivedEnd = false
             sabr.on('trackStateUpdate', tracks => {
                 receivedEnd = (selected.hasAudio ? tracks.audio : tracks.video).endOfStreamReached
@@ -68,12 +140,20 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
                 if (status === 3) fail(new RetryPlayback('SABR playback rejected'))
             })
             try {
+                const isPostLiveDvr = session.isPostLiveDvr === true
                 const { audioStream, videoStream } = sabr.start(selected.hasAudio
-                    ? { isPostLiveDvr: false, enabledTrackTypes: EnabledTrackTypes.AUDIO_ONLY, audioFormat: selected }
+                    ? { isPostLiveDvr, enabledTrackTypes: EnabledTrackTypes.AUDIO_ONLY, audioFormat: selected }
                     : {
-                        isPostLiveDvr: false, videoFormat: selected,
-                        audioFormat: formats => formats.reduce((lowest, next) =>
-                            next.bitrate < lowest.bitrate ? next : lowest)
+                        isPostLiveDvr, videoFormat: selected,
+                        audioFormat: formats => {
+                            const audio = formats.filter(f => f.mimeType?.startsWith('audio/') && !f.isDrc)
+                            const pool = audio.length > 0
+                                ? audio
+                                : formats.filter(f => f.mimeType?.startsWith('audio/'))
+                            if (pool.length === 0) return undefined
+                            return pool.reduce((lowest, next) =>
+                                (next.bitrate ?? 0) < (lowest.bitrate ?? 0) ? next : lowest)
+                        }
                     })
                 // Cancelling the companion audio would also cancel the video.
                 type WebStream = Parameters<typeof Readable.fromWeb>[0]
@@ -93,6 +173,7 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
                 throw failure ?? error
             } finally {
                 await sabr.abort()
+                minter?.close()
             }
         })
     } finally {

@@ -157,7 +157,7 @@ SABR runs in Node.js using TypeScript and npm dependencies. It requires no Pytho
 The SABR token minter loads jsdom lazily and redirects the one module path jsdom resolves at load time, so a bundle produced by `bun build` or esbuild also works on a machine without `node_modules`.
 
 > [!IMPORTANT]
-> SABR buffers one track on temporary disk before delivering bytes. Allow enough space for the track and set any timeout to cover the entire download. The downloader checks the last segment and compares the byte count when YouTube supplies a size. Rejected or incomplete transfers get up to three attempts in total. If none succeeds, the stream emits an error.
+> SABR buffers one track on temporary disk before delivering bytes. Allow enough space for the track and set any timeout to cover the entire download. The downloader checks the last segment and compares the byte count when YouTube supplies a size. Rejected transfers, incomplete tracks and session refresh failures get up to three attempts in total. If none succeeds, the stream emits an error.
 
 Pass **`sabr: true`** to `untube()` or `untube.getVideoInfo()` to force WEB SABR playback for on-demand videos. This option overrides `client`. Cookies are optional.
 
@@ -190,11 +190,11 @@ for (const [format, file] of [['140', 'audio.m4a'], ['160', 'video.mp4']]) {
 
 When `format.protocol === 'sabr'`, `format.url` is a shared streaming endpoint. Use `untube()` to handle the protocol. Each download outputs one track. Video downloads also receive and discard companion audio. The `mode` option applies to direct downloads only. Live streams are unsupported.
 
-SABR reports progress while downloading the selected track to temporary storage. Use either `onProgress` or `track.on('progress', callback)`. Each retry increments `attempt` and resets `downloadedBytes`. When the size is unknown, `totalBytes` and intermediate `percent` values are `null`. A 100% update means the track passed verification. Await `pipeline()` for the destination file to finish writing.
+SABR reports progress while downloading the selected track to temporary storage. Use either `onProgress` or `track.on('progress', callback)`. Each retry increments `attempt` and resets `downloadedBytes`. When the size is unknown, `totalBytes` and intermediate `percent` values are `null`. A 100% update means the track passed verification. Await `pipeline()` for the destination file to finish writing. When YouTube requests re-attestation or a reloaded player response mid-download, untube mints a new token or reloads the session in place before falling back to a full retry.
 
 ### Signed-in playback and format discovery
 
-Use the same options for metadata and playback. The cookie file uses [Netscape format](#cookie-handling) and may be updated during playback. Remove the `cookies` field for guest access.
+Use the same options for metadata and playback. The cookie file uses [Netscape format](#cookie-handling) and is read whenever untube fetches YouTube pages, including player reloads during playback; it may also be updated when YouTube sets cookies. Cookies are never sent to the streaming CDN. Remove the `cookies` field for guest access.
 
 ```js
 import untube from 'untube'
