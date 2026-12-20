@@ -61,10 +61,13 @@ function resolvePotEndpoint(providerUrl: string): string {
 async function fetchPoToken(
     endpoint: string,
     contentBinding: GvsContentBinding,
-    dispatcher: any
+    dispatcher: any,
+    signal?: AbortSignal
 ): Promise<{ poToken: string } | null> {
     try {
+        const timeout = AbortSignal.timeout(30_000)
         const res = await fetch(endpoint, {
+            signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ content_binding: contentBinding.value }),
@@ -89,6 +92,7 @@ async function fetchPoToken(
         }
         return { poToken: poToken.replace(/\+/g, '-').replace(/\//g, '_') }
     } catch (err) {
+        signal?.throwIfAborted()
         console.warn('Failed to fetch PO Token from provider:', (err as Error).message)
         return null
     }
@@ -98,14 +102,16 @@ async function getPoToken(
     providerUrl: string,
     contentBinding: GvsContentBinding,
     dispatcher: any,
-    proxy?: string
+    proxy: string | undefined,
+    attempts: ExtractionAttempts
 ): Promise<CachedPoToken | null> {
     const endpoint = resolvePotEndpoint(providerUrl)
     const cacheKey = JSON.stringify([endpoint, proxy || '', contentBinding.type, contentBinding.value])
+    if (attempts.retrySabr) poTokenCache.delete(cacheKey)
     const cached = poTokenCache.get(cacheKey)
     if (cached && cached.expires > Date.now()) return cached
 
-    const fresh = await fetchPoToken(endpoint, contentBinding, dispatcher)
+    const fresh = await fetchPoToken(endpoint, contentBinding, dispatcher, attempts.signal)
     if (!fresh) return null
 
     const entry: CachedPoToken = { ...fresh, expires: Date.now() + POT_CACHE_TTL_MS, route: proxy || '' }
@@ -444,9 +450,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
                     : 'A GVS PO token for guest playback requires visitor data, but YouTube did not provide it')
             }
             if (options.potProviderUrl) {
-                const pot = attempts.retrySabr
-                    ? await fetchPoToken(resolvePotEndpoint(options.potProviderUrl), binding, dispatcher)
-                    : await getPoToken(options.potProviderUrl, binding, dispatcher, options.proxy)
+                const pot = await getPoToken(options.potProviderUrl, binding, dispatcher, options.proxy, attempts)
                 if (pot) {
                     generatedPoToken = pot.poToken
                 }

@@ -80,6 +80,11 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
                 poToken = Buffer.from(initialTokenBytes).toString('base64url')
             }
             active.throwIfAborted()
+            let failure: Error | undefined
+            const fail = (error: Error) => {
+                failure ??= error
+                file.destroy(failure)
+            }
             let sabr: SabrStream
             try {
                 sabr = new SabrStream({
@@ -99,19 +104,16 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
                                 initialTokenBytes = undefined
                                 return token
                             }
-                            if (session.poToken) {
-                                // Provider-minted tokens are refreshed through the provider.
-                                try {
-                                    const fresh = await refreshed(active)
-                                    if (fresh.session.poToken) {
-                                        return new Uint8Array(Buffer.from(fresh.session.poToken, 'base64url'))
-                                    }
-                                } catch (error) {
-                                    if (active.aborted) throw error
-                                }
-                                return new Uint8Array(Buffer.from(session.poToken, 'base64url'))
+                            try {
+                                if (!session.poToken) return await mint()
+                                const fresh = await refreshed(active)
+                                if (!fresh.session.poToken) throw new Error('Missing refreshed SABR token')
+                                return new Uint8Array(Buffer.from(fresh.session.poToken, 'base64url'))
+                            } catch (error) {
+                                // googlevideo logs callback errors and continues with the old token.
+                                fail(new RetryPlayback('Failed to renew SABR playback token', { cause: error }))
+                                throw error
                             }
-                            return mint()
                         },
                         onReloadPlayerResponse: async () => {
                             const fresh = await refreshed(active)
@@ -130,15 +132,10 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
             sabr.on('trackStateUpdate', tracks => {
                 receivedEnd = (selected.hasAudio ? tracks.audio : tracks.video).endOfStreamReached
             })
-            let failure: Error | undefined
-            const fail = (error: Error) => {
-                failure ??= error
-                file.destroy(failure)
-            }
             sabr.on('error', error => fail(new RetryPlayback('SABR transfer failed', { cause: error })))
-            sabr.on('streamProtectionStatusUpdate', ({ status }) => {
-                if (status === 3) fail(new RetryPlayback('SABR playback rejected'))
-            })
+            // googlevideo emits protection status before checking the token generation.
+            // Let it handle stale responses and bounded re-attestation in this session.
+            let idle: NodeJS.Timeout | undefined
             try {
                 const isPostLiveDvr = session.isPostLiveDvr === true
                 const { audioStream, videoStream } = sabr.start(selected.hasAudio
@@ -159,8 +156,11 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
                 type WebStream = Parameters<typeof Readable.fromWeb>[0]
                 if (!selected.hasAudio) Readable.fromWeb(audioStream as WebStream).on('error', fail).resume()
                 const source = Readable.fromWeb((selected.hasAudio ? audioStream : videoStream) as WebStream)
+                // A request can keep returning control messages without any selected media.
+                idle = setTimeout(() => fail(new RetryPlayback('No SABR media received for 90 seconds')), 90_000)
                 source.on('data', (chunk: Buffer) => {
                     try {
+                        idle?.refresh()
                         received(chunk.byteLength)
                     } catch (error) {
                         source.destroy(error as Error)
@@ -172,8 +172,12 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
             } catch (error) {
                 throw failure ?? error
             } finally {
-                await sabr.abort()
-                minter?.close()
+                clearTimeout(idle)
+                try {
+                    await sabr.abort()
+                } finally {
+                    minter?.close()
+                }
             }
         })
     } finally {

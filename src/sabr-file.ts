@@ -23,6 +23,7 @@ export async function deliverTrack(output: PassThrough, expected: number | null,
     try {
         for (let attempt = 1; ; attempt++) {
             active.throwIfAborted()
+            const session = new AbortController()
             const file = createWriteStream(path, { signal: active, flags: 'w', mode: 0o600 })
             const closed = finished(file, { cleanup: true }).catch(error => error)
             try {
@@ -40,7 +41,7 @@ export async function deliverTrack(output: PassThrough, expected: number | null,
                 }
                 report(totalBytes ? 0 : null)
                 active.throwIfAborted()
-                await transfer(file, active, attempt, bytes => {
+                await transfer(file, AbortSignal.any([active, session.signal]), attempt, bytes => {
                     downloadedBytes += bytes
                     // Reserve 100% for the verified file, even if the last chunk arrived.
                     if (totalBytes) {
@@ -66,6 +67,7 @@ export async function deliverTrack(output: PassThrough, expected: number | null,
                 active.throwIfAborted()
                 if (!(error instanceof RetryPlayback) || attempt >= 3) throw error
             } finally {
+                session.abort()
                 file.destroy()
                 await closed
             }
