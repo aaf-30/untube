@@ -1,4 +1,4 @@
-import { registerSabr, downloadSabr } from './sabr.js'
+import { registerSabr, downloadSabr, streamSabr } from './sabr.js'
 import CookieManager, { RawCookie } from './cookie-manager.js'
 import jsc from './solver-bundle.js'
 import crypto from 'node:crypto'
@@ -932,10 +932,15 @@ function untube(idOrUrl: string, options: UntubeOptions = {}): PassThrough {
 
             if (stream.destroyed) return
             if (format.protocol === 'sabr') {
-                await downloadSabr(format, stream, options.proxy, options.signal, async signal => {
+                const refresh = async (signal: AbortSignal) => {
                     const fresh = await extractInfo(info.id, options, signal, true)
                     return fresh.formats
-                })
+                }
+                if (options.mode === 'sequential') {
+                    await streamSabr(format, stream, options.proxy, options.signal, refresh)
+                } else {
+                    await downloadSabr(format, stream, options.proxy, options.signal, refresh)
+                }
                 return
             }
 

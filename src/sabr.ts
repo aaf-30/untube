@@ -1,10 +1,10 @@
 import { SabrStream, type SabrStreamConfig } from 'googlevideo/sabr-stream'
 import type { SabrFormat } from 'googlevideo/shared-types'
 import { buildSabrFormat, EnabledTrackTypes } from 'googlevideo/utils'
-import { Readable, type PassThrough } from 'node:stream'
+import { Readable, type PassThrough, type Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fetch as undiciFetch, Headers as UndiciHeaders, ProxyAgent } from 'undici'
-import { deliverTrack, RetryPlayback } from './sabr-file.js'
+import { deliverStream, deliverTrack, RetryPlayback, type Transfer } from './sabr-file.js'
 import type { SabrMinter } from './pot/sabr.js'
 import type { YouTubeFormat } from './index.js'
 
@@ -38,8 +38,10 @@ function sameTrack(a: SabrFormat, b: SabrFormat) {
         a.contentLength === b.contentLength
 }
 
-export async function downloadSabr(format: YouTubeFormat, output: PassThrough, proxy: string | undefined,
-    signal: AbortSignal | undefined, refresh: (signal: AbortSignal) => Promise<YouTubeFormat[]>) {
+type Delivery<S extends Writable> = (output: PassThrough, expected: number | null, signal: AbortSignal | undefined, transfer: Transfer<S>) => Promise<void>
+
+async function runSabr<S extends Writable>(format: YouTubeFormat, output: PassThrough, proxy: string | undefined,
+    signal: AbortSignal | undefined, refresh: (signal: AbortSignal) => Promise<YouTubeFormat[]>, deliver: Delivery<S>) {
     const initial = lookup(format)
     const wanted = initial.selected
     const dispatcher = proxy ? new ProxyAgent(proxy) : undefined
@@ -56,7 +58,7 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
         return fresh
     }
     try {
-        await deliverTrack(output, format.filesize, signal, async (file, active, attempt, received) => {
+        await deliver(output, format.filesize, signal, async (sink, active, attempt, received, hooks) => {
             const track = attempt > 1 ? await refreshed(active) : initial
             const { session, selected } = track
             let minter: SabrMinter | undefined
@@ -83,7 +85,7 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
             let failure: Error | undefined
             const fail = (error: Error) => {
                 failure ??= error
-                file.destroy(failure)
+                sink.destroy(failure)
             }
             let sabr: SabrStream
             try {
@@ -136,6 +138,7 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
             // googlevideo emits protection status before checking the token generation.
             // Let it handle stale responses and bounded re-attestation in this session.
             let idle: NodeJS.Timeout | undefined
+            let unlistenDrain: (() => void) | undefined
             try {
                 const isPostLiveDvr = session.isPostLiveDvr === true
                 const { audioStream, videoStream } = sabr.start(selected.hasAudio
@@ -157,7 +160,14 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
                 if (!selected.hasAudio) Readable.fromWeb(audioStream as WebStream).on('error', fail).resume()
                 const source = Readable.fromWeb((selected.hasAudio ? audioStream : videoStream) as WebStream)
                 // A request can keep returning control messages without any selected media.
-                idle = setTimeout(() => fail(new RetryPlayback('No SABR media received for 90 seconds')), 90_000)
+                const armIdle = () => {
+                    clearTimeout(idle)
+                    idle = setTimeout(() => {
+                        if (!hooks?.isPaused?.()) fail(new RetryPlayback('No SABR media received for 90 seconds'))
+                    }, 90_000)
+                }
+                armIdle()
+                unlistenDrain = hooks?.onDrain?.(armIdle)
                 source.on('data', (chunk: Buffer) => {
                     try {
                         idle?.refresh()
@@ -166,13 +176,14 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
                         source.destroy(error as Error)
                     }
                 })
-                await pipeline(source, file, { signal: active })
+                await pipeline(source, sink, { signal: active })
                 if (failure) throw failure
                 if (!receivedEnd) throw new RetryPlayback('Missing final SABR segment')
             } catch (error) {
                 throw failure ?? error
             } finally {
                 clearTimeout(idle)
+                unlistenDrain?.()
                 try {
                     await sabr.abort()
                 } finally {
@@ -183,4 +194,14 @@ export async function downloadSabr(format: YouTubeFormat, output: PassThrough, p
     } finally {
         await dispatcher?.destroy()
     }
+}
+
+export async function downloadSabr(format: YouTubeFormat, output: PassThrough, proxy: string | undefined,
+    signal: AbortSignal | undefined, refresh: (signal: AbortSignal) => Promise<YouTubeFormat[]>) {
+    return runSabr(format, output, proxy, signal, refresh, deliverTrack)
+}
+
+export async function streamSabr(format: YouTubeFormat, output: PassThrough, proxy: string | undefined,
+    signal: AbortSignal | undefined, refresh: (signal: AbortSignal) => Promise<YouTubeFormat[]>) {
+    return runSabr(format, output, proxy, signal, refresh, deliverStream)
 }

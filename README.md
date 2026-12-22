@@ -129,7 +129,7 @@ stream.pipe(fs.createWriteStream('video.mp4'));
 | `format` | `string` | `'highest'` | Quality preset (e.g., `'highestaudio'`, `'1080p'`) or specific `itag`. |
 | `filter` | `string \| function` | `undefined` | Filter formats (e.g., `'audioonly'`, `'videoonly'`). |
 | `onProgress` | `(progress: DownloadProgress) => void` | `undefined` | Receive the same updates as the `progress` event for parallel and SABR downloads. |
-| `mode` | `'parallel' \| 'sequential'` | `'parallel'` | Download strategy. `'parallel'` is faster; `'sequential'` is better for live playback. |
+| `mode` | `'parallel' \| 'sequential'` | `'parallel'` | Download strategy. `'parallel'` downloads/buffers to temp disk before piping; `'sequential'` streams directly on the fly (also supported for `sabr: true` without disk buffering). |
 | `sabr` | `boolean` | `false` | Force WEB SABR playback. Overrides `client`. |
 | `proxy` | `string` | `undefined` | Proxy URL (HTTP/HTTPS). |
 | `cookies` | `string \| RawCookie` | `undefined` | Path to Netscape cookie file or `RawCookie` instance. |
@@ -157,7 +157,9 @@ SABR runs in Node.js using TypeScript and npm dependencies. It requires no Pytho
 The SABR token minter loads jsdom lazily and redirects the one module path jsdom resolves at load time, so a bundle produced by `bun build` or esbuild also works on a machine without `node_modules`.
 
 > [!IMPORTANT]
-> SABR buffers one track on temporary disk before delivering bytes. Allow enough space for the track and set any timeout to cover the entire download. The downloader checks the last segment and compares the byte count when YouTube supplies a size. Rejected transfers, incomplete tracks and session refresh failures get up to three attempts in total. If none succeeds, the stream emits an error.
+> By default (`mode: 'parallel'`), SABR buffers one track on temporary disk before delivering bytes. Allow enough space for the track and set any timeout to cover the entire download. The downloader checks the last segment and compares the byte count when YouTube supplies a size. Rejected transfers, incomplete tracks and session refresh failures get up to three attempts in total. If none succeeds, the stream emits an error.
+>
+> Pass `mode: 'sequential'` with `sabr: true` to stream on the fly without writing to disk. Pre-first-byte failures still retry up to three attempts; once media bytes start flowing, any mid-stream error or incomplete track immediately emits an error on the stream.
 
 Pass **`sabr: true`** to `untube()` or `untube.getVideoInfo()` to force WEB SABR playback for on-demand videos. This option overrides `client`. Cookies are optional.
 
@@ -188,7 +190,7 @@ for (const [format, file] of [['140', 'audio.m4a'], ['160', 'video.mp4']]) {
 }
 ```
 
-When `format.protocol === 'sabr'`, `format.url` is a shared streaming endpoint. Use `untube()` to handle the protocol. Each download outputs one track. Video downloads also receive and discard companion audio. The `mode` option applies to direct downloads only. Live streams are unsupported.
+When `format.protocol === 'sabr'`, `format.url` is a shared streaming endpoint. Use `untube()` to handle the protocol. Each download outputs one track. Video downloads also receive and discard companion audio. Set `mode: 'sequential'` for on-the-fly streaming without temporary disk storage, or leave the default (`'parallel'`) for disk-buffered full-track retry. Live streams are unsupported.
 
 SABR reports progress while downloading the selected track to temporary storage. Use either `onProgress` or `track.on('progress', callback)`. Each retry increments `attempt` and resets `downloadedBytes`. When the size is unknown, `totalBytes` and intermediate `percent` values are `null`. A 100% update means the track passed verification. Await `pipeline()` for the destination file to finish writing. When YouTube requests re-attestation or a reloaded player response mid-download, untube mints a new token or reloads the session in place before falling back to a full retry.
 
