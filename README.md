@@ -141,10 +141,10 @@ stream.pipe(fs.createWriteStream('video.mp4'));
 | `sabr` | `boolean` | `false` | Force WEB SABR playback. Overrides `client`. |
 | `proxy` | `string` | `undefined` | Proxy URL (HTTP/HTTPS). |
 | `cookies` | `string \| RawCookie` | `undefined` | Path to Netscape cookie file or `RawCookie` instance. Cookie files are updated in place with rotations/deletions from YouTube's `Set-Cookie` responses. |
-| `client` | `string` | `undefined` | Force a specific InnerTube client (`visionos`, `mweb`). Defaults to trying them in that order. |
+| `client` | `string` | `undefined` | Force a specific InnerTube client (`visionos`, `ios_producer`, `mweb`). Defaults to trying them in that order. |
 | `potProviderUrl` | `string` | `undefined` | Optional bgutil-compatible PO token provider. Accepts either a base URL (e.g. `http://127.0.0.1:4416`) or the full `/get_pot` endpoint. When omitted, tokens are minted in-process. |
 
-A successful `visionos` request skips token generation. For `mweb`, local sessions and tokens are cached per proxy. Call `closeMinter()` to release those sessions. Local WEB SABR downloads create a fresh video-bound token at playback time. Metadata requests alone do not start the local SABR minter.
+A successful `visionos` or `ios_producer` request skips token generation. For `mweb`, local sessions and tokens are cached per proxy. Call `closeMinter()` to release those sessions. Local WEB SABR downloads create a fresh video-bound token at playback time. Metadata requests alone do not start the local SABR minter.
 
 For direct formats, `getVideoInfo()` probes a final media URL after signature solving and token attachment. If the CDN returns 403 for `mweb`, it discards cached tokens for that proxy, resets the local minter, and retrieves fresh metadata once. A repeated 403 fails or falls back to another available client. Minting failures on `mweb` now reject the request instead of returning URLs without a PO token. Network errors during the probe remain best-effort.
 
@@ -331,7 +331,7 @@ console.log('Thumbnail:', track.thumbnail);
 
 Using cookies is highly recommended to avoid rate limits, access age-restricted videos, or bypass regional restrictions.
 
-The default client order stays `visionos` then `mweb` even when cookies are supplied. The watch page can be signed in while `visionos` plays as a guest. For account playback, pass `{ client: 'mweb', cookies: 'cookies.txt' }` for direct URLs or `{ sabr: true, cookies: 'cookies.txt' }` for WEB SABR. Check `info.logged_in` to see the playback status.
+The default client order stays `visionos`, `ios_producer`, then `mweb` even when cookies are supplied. The watch page can be signed in while `visionos` and `ios_producer` play as a guest. For account playback, pass `{ client: 'mweb', cookies: 'cookies.txt' }` for direct URLs or `{ sabr: true, cookies: 'cookies.txt' }` for WEB SABR. Check `info.logged_in` to see the playback status.
 
 ### 1. Using a File (Netscape format)
 Export cookies in **Netscape format** from your browser (e.g., using "Get cookies.txt LOCALLY" extension) and provide the file path:
@@ -365,7 +365,7 @@ untube('videoId', { cookies: myRawCookie });
 | `thumbnail` | `string` | Highest resolution thumbnail URL. |
 | `formats` | `YouTubeFormat[]` | Array of available formats. |
 | `captions` | `YouTubeCaption[]` | Array of available subtitles. |
-| `logged_in` | `boolean \| null` | Playback login status. Always `false` for guest-only `visionos`. For `mweb` and WEB SABR, the player response takes precedence over the watch page. |
+| `logged_in` | `boolean \| null` | Playback login status. Always `false` for guest-only `visionos` and `ios_producer`. For `mweb` and WEB SABR, the player response takes precedence over the watch page. |
 | `watch_logged_in` | `boolean \| null` | Watch-page login status from `ytcfg.LOGGED_IN`. Returns `null` when unavailable. |
 | `has_auth_cookies` | `boolean` | Whether the original cookie jar contained a SAPISID-family cookie and LOGIN_INFO. If true and `watch_logged_in === false`, the session may have expired. |
 

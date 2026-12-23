@@ -207,7 +207,7 @@ export interface VideoInfo {
     formats: YouTubeFormat[]
     captions: YouTubeCaption[]
     availability: string
-    /** Playback login status. VISIONOS always requests guest playback. */
+    /** Playback login status. Guest-only clients (VISIONOS, IOS_PRODUCER) always request guest playback. */
     logged_in: boolean | null
     /** Watch-page ytcfg.LOGGED_IN, independent of the selected player client. */
     watch_logged_in: boolean | null
@@ -247,6 +247,18 @@ export const CLIENT_CONFIGS: Record<string, InnerTubeClientConfig> = {
         osName: 'visionOS',
         osVersion: '26.5.23O471'
     },
+    ios_producer: {
+        name: 'ios_producer',
+        clientName: 'IOS_PRODUCER',
+        clientVersion: '0.147.945',
+        clientId: '92',
+        userAgent: 'com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+        origin: 'https://www.youtube.com',
+        deviceMake: 'Apple',
+        deviceModel: 'iPhone16,2',
+        osName: 'iPhone',
+        osVersion: '18.3.2.22D82'
+    },
     mweb: {
         name: 'mweb',
         clientName: 'MWEB',
@@ -257,12 +269,15 @@ export const CLIENT_CONFIGS: Record<string, InnerTubeClientConfig> = {
     }
 }
 
+const GUEST_ONLY_CLIENTS = new Set(['visionos', 'ios_producer'])
+const JSLESS_CLIENTS = new Set(['visionos', 'ios_producer'])
+
 export interface GetVideoInfoOptions {
     cookies?: string | RawCookie
     proxy?: string
     /** Force WEB SABR playback instead of direct URLs. Overrides client. */
     sabr?: boolean
-    client?: 'visionos' | 'mweb' | string
+    client?: 'visionos' | 'ios_producer' | 'mweb' | string
     potProviderUrl?: string
 }
 
@@ -374,7 +389,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
     const apiCookieString = cm.getCookieString(apiUrl)
     const sapisidCookie = cm.jar.getCookiesSync(apiUrl).find((c: any) => c.key === 'SAPISID')
 
-    const directClients = ['visionos', 'mweb']
+    const directClients = ['visionos', 'ios_producer', 'mweb']
     const useSabr = options.sabr === true
     if (!useSabr && options.client && !directClients.includes(options.client)) {
         if (options.client === 'web') {
@@ -417,6 +432,13 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
         if (clientConfig.osName) clientPayload.osName = clientConfig.osName
         if (clientConfig.osVersion) clientPayload.osVersion = clientConfig.osVersion
 
+        const contentPlaybackContext: Record<string, any> = {
+            html5Preference: 'HTML5_PREF_WANTS'
+        }
+        if (!JSLESS_CLIENTS.has(clientKey) && sts != null) {
+            contentPlaybackContext.signatureTimestamp = sts
+        }
+
         const payload: any = {
             context: {
                 client: clientPayload
@@ -425,10 +447,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
             racyCheckOk: true,
             contentCheckOk: true,
             playbackContext: {
-                contentPlaybackContext: {
-                    html5Preference: 'HTML5_PREF_WANTS',
-                    signatureTimestamp: sts
-                }
+                contentPlaybackContext
             }
         }
         const clientVisitorData: string | undefined = visitorData
@@ -480,7 +499,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
         if (clientVisitorData) {
             apiHeaders['X-Goog-Visitor-Id'] = clientVisitorData
         }
-        if (clientKey !== 'visionos') {
+        if (!GUEST_ONLY_CLIENTS.has(clientKey)) {
             if (apiCookieString) {
                 apiHeaders['Cookie'] = apiCookieString
             }
@@ -508,7 +527,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
             } as any)
 
             const apiSetCookies = (apiRes.headers as any).getSetCookie()
-            if (apiSetCookies && apiSetCookies.length > 0 && clientKey !== 'visionos') {
+            if (apiSetCookies && apiSetCookies.length > 0 && !GUEST_ONLY_CLIENTS.has(clientKey)) {
                 apiSetCookies.forEach((cookie: any) => cm.setCookieString(cookie, apiUrl))
                 await cm.save()
             }
@@ -523,7 +542,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
                 const reason = resJson.playabilityStatus.reason || resJson.playabilityStatus.status
                 // A "Sign in..." reason while the jar holds auth cookies means YouTube no
                 // longer accepts that session, which usually means it has expired.
-                const hint = hasAuthCookies && clientKey !== 'visionos' && /sign in/i.test(String(reason))
+                const hint = hasAuthCookies && !GUEST_ONLY_CLIENTS.has(clientKey) && /sign in/i.test(String(reason))
                     ? ' -- the provided cookies look authenticated but YouTube rejected them; they have probably expired or been rotated. Re-export them.'
                     : ''
                 lastError = new Error(`YouTube Error (${clientKey}): ${reason}${hint}`)
@@ -724,7 +743,7 @@ async function getVideoInfoAttempt(idOrUrl: string, options: GetVideoInfoOptions
 
     // The watch page can be signed in while the player request is anonymous.
     const loggedOut = json.responseContext?.mainAppWebResponseContext?.loggedOut
-    const playerLoggedIn = successfulClient === 'visionos' ? false
+    const playerLoggedIn = GUEST_ONLY_CLIENTS.has(successfulClient) ? false
         : typeof loggedOut === 'boolean' ? !loggedOut : loggedIn
     const result: VideoInfo = {
         ...normalizeYtDlp(json),
